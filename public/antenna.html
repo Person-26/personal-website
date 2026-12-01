@@ -8,6 +8,7 @@
 <link rel="preload" href="/fonts/spectral-400.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/spectral-600.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/waves.css">
+<meta name="leaderboard-api" content="https://perrycai-leaderboard.fly.dev">
 <style>
   html, body { height: 100%; overflow: hidden; }
   main.app { position: fixed; inset: 0; max-width: none; margin: 0; padding: 0;
@@ -40,6 +41,10 @@
   details { margin-top: 14px; font-size: 0.8em; }
   details summary { cursor: pointer; font-weight: 600; }
   details p { margin: 0.4em 0; }
+  .panel select { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid color-mix(in srgb, var(--fg) 25%, transparent); border-radius: 6px; padding: 2px 6px; }
+  .panel input[type="text"], #lb-name { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid color-mix(in srgb, var(--fg) 25%, transparent); border-radius: 6px; padding: 2px 6px; width: 12em; }
+  .board { margin: 4px 0; padding-left: 1.6em; }
+  .board li.me { color: var(--neg); }
   .hidden { display: none !important; }
   @media (max-width: 760px) {
     main.app { grid-template-columns: 1fr; grid-template-rows: 58svh minmax(0, 1fr); }
@@ -68,6 +73,22 @@
     <p class="brief" id="level-brief"></p>
     <div class="panel">
       <ul class="goals" id="goals"></ul>
+      <div id="sandbox" class="hidden">
+        <div class="row"><label>emitters <select id="sb-em">
+          <option value="L4">4 on the left</option><option value="L8">8 on the left</option><option value="L">12 on the left</option>
+          <option value="LR">12 on each side</option><option value="S5">5 to place</option></select></label></div>
+        <div class="row">colours
+          <label style="width:auto"><input type="checkbox" data-sb-lam="460"> 460</label>
+          <label style="width:auto"><input type="checkbox" data-sb-lam="540"> 540</label>
+          <label style="width:auto"><input type="checkbox" data-sb-lam="620"> 620 nm</label></div>
+        <div class="row"><label>hardware <select id="sb-hw">
+          <option value="phase">phase shifters</option><option value="delays">true time delays</option><option value="2bit">full power, 2-bit phases</option></select></label></div>
+        <div class="row"><label>walls <select id="sb-walls">
+          <option value="none">none</option><option value="hard">hard mirror above</option><option value="soft">soft mirror above</option>
+          <option value="corner">corner (hard above, soft right)</option><option value="half">two half mirrors</option>
+          <option value="slit">absorbing screen with a slit</option><option value="pillars">two hard pillars</option><option value="plate">slanted soft plate</option></select></label></div>
+        <div class="row"><button class="mode" type="button" id="sb-add-t">Add receiver</button><button class="mode" type="button" id="sb-add-q">Add eavesdropper</button></div>
+      </div>
       <div class="row" id="hardware"></div>
       <div class="row" id="design-colour"></div>
       <div class="row" id="tools"></div>
@@ -81,20 +102,28 @@
       <div class="row"><button class="mode" type="button" id="reset">Start again</button></div>
       <p class="row" id="status" aria-live="polite"></p>
       <div class="row"><button class="mode hidden" type="button" id="next">Next level →</button></div>
+      <div id="board" class="box hidden">
+        <div class="row"><strong>Leaderboard</strong> <span id="my-score"></span></div>
+        <div class="row"><label style="width:auto">name <input id="lb-name" maxlength="24" autocomplete="nickname"></label>
+          <button class="mode" type="button" id="lb-submit">Submit score</button></div>
+        <p class="row muted" id="lb-msg" aria-live="polite"></p>
+        <ol id="lb-list" class="board"></ol>
+      </div>
     </div>
     <noscript><p>The game needs JavaScript.</p></noscript>
     <details>
       <summary>How to play</summary>
-      <p>Drive the emitters so the light reaches the receivers and misses the eavesdroppers. Add tools and drag their handles: a focus (cross), a steered beam (arrow), a null (ring). Click an emitter to shift its phase by hand. Each tool unlocks once you've done its job by hand.</p>
+      <p>Drive the emitters so the light reaches the receivers and misses the eavesdroppers. Add tools and drag their handles: a focus (cross), a steered beam (arrow), a null (ring). Click an emitter to shift its phase by hand. Each tool unlocks once you've done its job by hand. The last levels have walls and obstacles the tools don't know about. Daily is a new, harder challenge each day (once Cancel is done); Sandbox lets you set everything up yourself. Your score is your weakest receiver's reading; beat it on the leaderboard.</p>
     </details>
     <details>
       <summary>How it works</summary>
-      <p class="muted">The light is the site's: a 2D wave, one frequency per colour. Each emitter sends out a circular wave whose strength and phase the drive sets, and the light everywhere is the sum of all of them. Each colour has its own wavelength, so the same settings send each colour differently. The readings use the light's average intensity; the moving waves are shown slowed down.</p>
+      <p class="muted">The light is the site's: a 2D wave, one frequency per colour. Each emitter sends out a circular wave whose strength and phase the drive sets, and the light everywhere is the sum of all of them. Each colour has its own wavelength, so the same settings send each colour differently. Walls are mirrors: a hard one reflects the light as it is, a soft one flips it (so the light is zero on the wall), a half mirror reflects half of it, an absorbing one takes it in. Obstacles of any shape also bend the light around their edges and through openings. The readings use the light's average intensity; the moving waves are shown slowed down.</p>
     </details>
   </div>
 </main>
 
 <script src="/antenna-physics.js"></script>
+<script src="/antenna-levels.js"></script>
 <script src="/antenna.js"></script>
 </body>
 </html>

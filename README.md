@@ -3,6 +3,12 @@
 Static site (plain HTML/CSS/JS, no build step on deploy). Site files live in `public/`.
 
 Deployed to Cloudflare Workers via `npx wrangler deploy` on every push to `main`.
+The beamforming game's leaderboard runs separately on fly.io (`leaderboard/server.mjs`, `fly.toml`,
+app `perrycai-leaderboard`): plain Node with its built-in SQLite on a volume. `GET /api/board?b=...`
+lists a board, `POST /api/score` takes a design and works its score out itself with the game's own code
+(`public/antenna-physics.js`, `public/antenna-levels.js`), so scores can't be faked. The page finds it
+through its `leaderboard-api` meta tag (locally, on port 8790: `PORT=8790 node leaderboard/server.mjs`).
+Deploy it with `fly deploy` from the repo's root.
 
 Pages are drawn by `waves.js` as simulated light: a scalar wave field of three visible frequencies on a plane in open space,
 driven only by open (non-reflecting) boundaries at its left and right and solved mode by mode with FFTs
@@ -23,7 +29,17 @@ holds the physics; each reading is the light at a station relative to the most t
 there (all emitters at full amplitude, arriving in step), and the light is drawn as the same ratio
 with WebGL2 (`antenna.js`). Focus, steering and nulls are each done by hand first (setting emitter
 phases, with the panel showing how far each one's light arrives out of step), which unlocks the
-tool. Every level has the same goal: each receiver within 1.5 dB of the best design an optimizer found
+tool. The last levels add fixed walls the tools don't know about (hard, soft and half mirrors, exact by
+image sources for straight walls; the half mirror's reflection is taken as the same at every angle).
+Obstacles of any shape (screens with slits, pillars, plates, corners; soft, hard, half-reflecting or
+absorbing, the last two as impedance walls) are solved by the method of auxiliary sources: line
+sources just inside each obstacle, fitted so the boundary condition holds round its outline; the field
+outside is then an exact sum of waves, accurate to about 1e-3 (checked against the exact solution for a
+circular pillar and by refining the sources). A daily challenge is generated from the date (seeded, so
+the same for everyone), with two shapes of random kinds, 2-3 receivers, 1-2 eavesdroppers and
+sometimes coarse phases or two colours; its best is found in the browser by the same kind of
+optimizer. It opens after the Cancel level. A sandbox sets the emitters,
+colours, hardware, walls and stations freely. Every level has the same goal: each receiver within 1.5 dB of the best design an optimizer found
 for that level with the in-game tools (its 0 dB), each eavesdropper at -15 dB or less; progress and designs are kept in `localStorage`.
 
 `cv.pdf` is the CV page printed (its print styles are at the end of `waves.css`). After editing
