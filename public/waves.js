@@ -31,12 +31,13 @@
 //
 // Arrival, exactly: for each mode, the crossing from an end is a 1D Klein-Gordon problem in x
 // (u_tt = c^2 u_xx - c^2 (k^2 - kx^2) u), whose response to a wave switched on at the end is known
-// (computed here through its spectrum): nothing until the light-speed front, then the wave arriving
-// at its group velocity c |kx| / k, dispersed. The ends switch on sharply (RAMP), so the front rings:
-// precursors ahead of it, overshoot and beats behind it, travelling in from the ends. It depends only on |kx| / k and the distance from
-// the end. So the light is split by |kx| / k (NODES smooth bands per end, on a log scale of
-// k / |kx|) and each band is stored as an image; each frame, each band is weighted by its
-// response at each point's distance from its end, and they add up to the field now.
+// in closed form: nothing until the light-speed front, then the wave arriving at its group velocity
+// c |kx| / k, dispersed. The ends switch on sharply (RAMP), so the front rings: precursors ahead of
+// it, overshoot and beats behind it, travelling in from the ends. Summed over a row's modes, the
+// response is a function of rho = sqrt(tau^2 - (x / c)^2) alone (see "The arrival, in closed form"
+// below): a table near the front and, beyond it, a slowly varying envelope on a ring of rho steps,
+// per row, end and frequency. Each frame every pixel adds the light that reached it since the last
+// frame to its running sum; once the slowest light has arrived (amax), the steady field is drawn.
 //
 // The page changes when it loads and while it scrolls. The field moves with the page; the ends are
 // refitted as it scrolls (each refit keeps the light already there and fits only what is new),
@@ -80,7 +81,6 @@ const STEP_WORK = 1 << 20;  // transform points per frame for a scrolled fit (it
 const RING = 12;           // grid points around the screen left free by the fit; the ends sit at its edge
 const RAMP = 0.04;         // s: the ends switch a row's light on over this (8 cycles at 200 Hz):
                            // sharp, so the light arrives as a ringing front, not a fade
-const NODES = 8;           // bands of k / |kx| per end
 const WELL_N = 192;        // samples of the dragged well's path kept ...
 const WELL_DT = 1 / 80;    // s: ... one per this (so 2.4 s of it: longer than light takes to cross)
 const WELL_R0 = 4;         // grid points: the well's core
@@ -94,9 +94,6 @@ const BELL = 0.1;          // s: the window the shaking is measured over (its be
 const WIN_A = BELL / Math.sqrt(3);   // s: the window is one-sided, tau^2 e^(-tau / WIN_A) at age tau:
                            // as wide in frequency as that bell, but weighted toward now (it lags
                            // ~0.15 s, where a symmetric bell kept causal lags 0.23 s)
-const LS0 = Math.log(1 / BAND), LS1 = Math.log(1 / GRAZE), DLS = (LS1 - LS0) / (NODES - 1);
-const ND = 64, NA = 1024;  // response table: distances 0..tmax; ages from the light-speed front to settled
-const FS = 100;            // Hz: the response is computed at this many samples per s
 const STEP_GAP = 100;      // ms: start a refit at most this often while scrolling
 
 const root = document.documentElement;
@@ -120,14 +117,15 @@ try {
   gl = canvas.getContext('webgl2', { antialias: false, depth: false, stencil: false, alpha: false });
 } catch (e) { gl = null; }
 if (!gl || !gl.getExtension('EXT_color_buffer_float')) return;   // the plain HTML page stays
-const LINEAR = !!gl.getExtension('OES_texture_float_linear');     // filtered table lookups
 
 // ---------------------------------------------------------------- shaders
 // The grid (F.x x F.y, powers of two, periodic) holds the screen at (OX, OY) and a free ring
 // around it; the window is the screen and its ring. Fields and spectra hold two complex numbers
 // per texel: frequencies 2p and 2p + 1 of part p (the fourth is spare: on the window, where most of
 // the memory is, part 1 is stored with two channels, not four).
-const HEAD = '#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler2DArray;\nout vec4 o;\n';
+// GLSL leaves % undefined for negative operands (SwiftShader treats them as unsigned): imod is a mod in [0, n).
+const HEAD = '#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler2DArray;\nout vec4 o;\n' +
+  'int imod(int a, int n) { int r = a - n * int(floor(float(a) / float(n))); return r < 0 ? r + n : r >= n ? r - n : r; }\n';
 const VS = '#version 300 es\nin vec2 p;\nvoid main(){ gl_Position = vec4(p, 0.0, 1.0); }';
 const CPLX = `
 vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
@@ -214,24 +212,265 @@ void main() {
   float a0 = sqrt(max(dot(share[0], t), 0.0)), a1 = sqrt(max(dot(share[1], t), 0.0));
   o = vec4(a0 * unit(z0), a1 * unit(z1));
 }`;
-// One band of the fitted light, half transformed (x still spectral): the light from end `side`
-// (0 left: kx > 0; 1 right) in band `node` of log(k / |kx|) (smooth hats that add up to one).
-// Conjugated for the inverse transform.
-const FS_HAT = HEAD + Q + `
-uniform sampler2D X;
-uniform vec2 k;
-uniform int side, node;
-float hat(float kx, float k) {
-  if (side == 0 ? kx <= 0.0 : kx >= 0.0) return 0.0;
-  float ls = clamp(log(k / abs(kx)), ${LS0.toFixed(6)}, ${LS1.toFixed(6)});
-  return max(0.0, 1.0 - abs(ls - ${LS0.toFixed(6)} - float(node) * ${DLS.toFixed(6)}) / ${DLS.toFixed(6)});
+// Several outputs (location i: o<i>).
+const HEADN = n => HEAD.replace('out vec4 o;\n', Array.from({ length: n }, (_, i) => `layout(location=${i}) out vec4 o${i};\n`).join(''));
+// The arrival, in closed form: per row and end, the light U' of each mode (kx, kappa); its response
+// H(rho) = sum U' kappa J1(kappa rho) / rho, tabulated near the front (rho < RHO0) and, beyond, as the
+// slowly varying Ghat(rho) = e^{i w rho} sum U' kappa H2_1(kappa rho) / (2 rho) on a ring of rho steps
+// HS; each pixel adds the integral of e^{i w tau} H over the light's new ages every frame (Gauss, 3
+// nodes per PH radians of phase), and the last RAMP of it (the source's turn-on) directly.
+const RHO0 = 0.015, NFI = 128, NDB = 128, HS = 1e-3, RAMPH = Math.round(RAMP / HS), PH = 4, JOFF = 2;
+const CPLX2 = `
+vec2 cdiv(vec2 a, vec2 b) { return vec2(a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y) / dot(b, b); }
+vec2 nI(vec2 a) { return vec2(a.y, -a.x); }
+vec2 cisC(float c) { return cis(6.28318531 * fract(c)); }
+const float AK1 = 0.375, AK2 = 0.1171875, AK3 = 0.1025390625, AK4 = 0.144195556640625;
+const float RHO0 = ${RHO0}, HS = ${HS}, RAMP = ${RAMP};
+float ramp(float x) { return x <= 0.0 ? 0.0 : x >= RAMP ? 1.0 : 0.5 - 0.5 * cos(3.14159265 * x / RAMP); }
+float dramp(float x) { return x <= 0.0 || x >= RAMP ? 0.0 : 1.57079633 / RAMP * sin(3.14159265 * x / RAMP); }`;
+
+// Each mode's light from end `side` in each row (slot), for part `part`'s frequencies: the fit's
+// (unconjugated, x-spectral) amplitude, moved to the end. Column (side * 3 + f) * NUM + i.
+const FS_UM = HEAD + CPLX + `
+uniform sampler2D X, MD;
+uniform int part, off, X0, WW, NUM;
+uniform ivec2 F;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int i = p.x % NUM, sf = p.x / NUM, s = sf / 3, f = sf % 3;
+  if ((f == 2) != (part == 1)) discard;
+  int n = int(texelFetch(MD, ivec2(i, f), 0).w);
+  if (n == 0) { o = vec4(0.0); return; }
+  vec4 x = texelFetch(X, ivec2(s == 0 ? n : F.x - n, p.y + off), 0);
+  int m2 = 2 * F.x, m = s == 0 ? n * (2 * X0 - 1) : -n * (2 * (X0 + WW) - 1);
+  m = imod(m, m2);
+  o = vec4(cmul(f == 1 ? x.zw : x.xy, cis(3.14159265 * float(m) / float(F.x))), 0.0, 0.0);
+}`;
+// The response near the front, H(i RHO0 / NFI), per row, end and frequency.
+const FS_FRONT = HEAD + `
+uniform sampler2D UM, MD;
+uniform int NUM;
+float bessj1(float x) {
+  float ax = abs(x);
+  if (ax < 8.0) {
+    float y = x * x;
+    return x * (72362614232.0 + y * (-7895059235.0 + y * (242396853.1 + y * (-2972611.439 + y * (15704.48260 + y * -30.16036606)))))
+      / (144725228442.0 + y * (2300535178.0 + y * (18583304.74 + y * (99447.43394 + y * (376.9991397 + y)))));
+  }
+  float z = 8.0 / ax, y = z * z, xx = ax - 2.356194491;
+  float a1 = 1.0 + y * (0.183105e-2 + y * (-0.3516396496e-4 + y * (0.2457520174e-5 + y * -0.240337019e-6)));
+  float a2 = 0.04687499995 + y * (-0.2002690873e-3 + y * (0.8449199096e-5 + y * (-0.88228987e-6 + y * 0.105787412e-6)));
+  float r = sqrt(0.636619772 / ax) * (cos(xx) * a1 - z * sin(xx) * a2);
+  return x < 0.0 ? -r : r;
 }
 void main() {
-  ivec2 n = ivec2(gl_FragCoord.xy);
-  float kx = wave(n).x;
-  vec4 x = texelFetch(X, n, 0) * vec4(vec2(hat(kx, k.x)), vec2(hat(kx, k.y)));
-  o = vec4(x.x, -x.y, x.z, -x.w);
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int i = p.x % ${NFI + 3}, sf = p.x / ${NFI + 3}, f = sf % 3;
+  float r = float(i) * ${(RHO0 / NFI).toExponential(8)};
+  vec2 h = vec2(0.0);
+  for (int m = 0; m < NUM; m++) {
+    float k = texelFetch(MD, ivec2(m, f), 0).x;
+    h += texelFetch(UM, ivec2(sf * NUM + m, p.y), 0).xy * (i == 0 ? 0.5 * k * k : k * bessj1(k * r) / r);
+  }
+  o = vec4(h, 0.0, 0.0);
 }`;
+// What the fast (H1) part of the response beyond RHO0 adds, by parts, at distance d_i = RHO0 sinh(i DS)
+// from the end: (B, Bw), the coefficients of ramp and its slope where the light passes RHO0, without
+// the phase e^{i w tau0}. Column NDB: S = sum U'.
+const FS_B = HEAD + CPLX + CPLX2 + `
+uniform sampler2D UM, MD;
+uniform int NUM;
+uniform float DS;
+uniform vec3 W;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int i = p.x % ${NDB + 1}, sf = p.x / ${NDB + 1}, f = sf % 3;
+  vec2 B = vec2(0.0), Bw = vec2(0.0);
+  if (i == ${NDB}) {
+    for (int m = 0; m < NUM; m++) B += texelFetch(UM, ivec2(sf * NUM + m, p.y), 0).xy;
+    o = vec4(B, 0.0, 0.0);
+    return;
+  }
+  float d = RHO0 * sinh(float(i) * DS), t0 = sqrt(d * d + RHO0 * RHO0), w = W[f];
+  for (int m = 0; m < NUM; m++) {
+    float k = texelFetch(MD, ivec2(m, f), 0).x;
+    vec2 u = texelFetch(UM, ivec2(sf * NUM + m, p.y), 0).xy;
+    float z = k * RHO0, iz = 1.0 / z, iz2 = iz * iz;
+    vec2 P = vec2(1.0 + AK2 * iz2 - AK4 * iz2 * iz2, AK1 * iz - AK3 * iz2 * iz);
+    vec2 Pd = vec2(-2.0 * AK2 * iz2 * iz + 4.0 * AK4 * iz2 * iz2 * iz, -AK1 * iz2 + 3.0 * AK3 * iz2 * iz2);
+    vec2 A = cmul(u, cmul(cis(-2.35619449), P)) * (k / (2.0 * RHO0) * sqrt(0.636619772 / z));
+    vec2 dA = cmul(A, vec2(-1.5 / RHO0, 0.0) + k * cdiv(Pd, P)) * (t0 / RHO0);
+    float p1 = w + k * t0 / RHO0, p2 = -k * d * d / (RHO0 * RHO0 * RHO0);
+    vec2 q = nI(A) / p1, dq = nI(dA) / p1 - nI(A) * p2 / (p1 * p1), e = cis(k * RHO0);
+    B -= cmul(q - nI(dq) / p1, e);
+    Bw -= cmul(nI(q) / p1, e);
+  }
+  o = vec4(B, Bw);
+}`;
+// New steps of the ring: Ghat and HS dGhat/drho at rho = j HS, j = step - the row's lit step + JOFF
+// (ahead, by the farthest distance, of the light's age), in column step mod NR; row side * HH + slot. Outputs (G0, G1), (G0', G1'), (G2, G2').
+const FS_RING = HEADN(3) + CPLX + CPLX2 + `
+uniform sampler2D UM, MD, AG;
+uniform int NUM, NR, HH, top, JOFF;
+uniform float AMAXJ;
+uniform vec3 W;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int s = p.y / HH, slot = p.y % HH;
+  float Ja = texelFetch(AG, ivec2(slot, 0), 0).x;
+  int j = int(Ja) + JOFF - imod(top - p.x, NR);
+  o0 = vec4(0.0); o1 = vec4(0.0); o2 = vec4(0.0);
+  if (Ja < 0.0 || Ja >= AMAXJ || j < 2) return;
+  float r = max(float(j) * HS, 0.5 * RHO0);
+  vec2 g[3], gd[3];
+  for (int f = 0; f < 3; f++) {
+    g[f] = vec2(0.0); gd[f] = vec2(0.0);
+    for (int m = 0; m < NUM; m++) {
+      vec4 md = texelFetch(MD, ivec2(m, f), 0);
+      float k = md.x, ph = float(uint(j) * (uint(md.y) | (uint(md.z) << 16))) * 1.46291808e-9;
+      vec2 u = texelFetch(UM, ivec2((s * 3 + f) * NUM + m, slot), 0).xy;
+      float z = k * r, iz = 1.0 / z, iz2 = iz * iz;
+      vec2 P = vec2(1.0 + AK2 * iz2 - AK4 * iz2 * iz2, -AK1 * iz + AK3 * iz2 * iz);
+      vec2 Pd = vec2(-2.0 * AK2 * iz2 * iz + 4.0 * AK4 * iz2 * iz2 * iz, AK1 * iz2 - 3.0 * AK3 * iz2 * iz2);
+      vec2 gm = cmul(u, cmul(cis(ph + 2.35619449), P)) * (k / (2.0 * r) * sqrt(0.636619772 / z));
+      g[f] += gm;
+      gd[f] += cmul(gm, vec2(-1.5 / r, W[f] - k) + k * cdiv(Pd, P));
+    }
+  }
+  o0 = vec4(g[0], g[1]); o1 = HS * vec4(gd[0], gd[1]); o2 = vec4(g[2], HS * gd[2]);
+}`;
+
+// Shared by the accumulator and the output: the integral, over the light's ages e (past the time d it
+// takes from the end) in [e0, e1], of e^{i w tau} H(rho) dtau, rho = sqrt(e (e + 2d)), per frequency;
+// with the turn-on ramp(ea - e) if wt. Near the front from the table; beyond, the slow (H2) part from
+// the ring (its fast part is done by parts, in the table BT).
+const ARR = `
+uniform sampler2D FR, RG0, RG1, RG2, AG;
+uniform int NR, JOFF, TN, HH, WW;
+uniform float cps, AMAXJ, fa;
+uniform vec3 W, KMX, KMN;
+const float GX[3] = float[3](-0.7745966692, 0.0, 0.7745966692), GW[3] = float[3](0.5555555556, 0.8888888889, 0.5555555556);
+vec3 FH() { return W * 0.159154943; }
+void gHat(int row, int lm, float r, out vec2 g[3]) {
+  float u = r / HS; int i = int(u); float x = u - float(i);
+  int c0 = (lm + i) % NR, c1 = (c0 + 1) % NR;
+  vec4 a0 = texelFetch(RG0, ivec2(c0, row), 0), b0 = texelFetch(RG1, ivec2(c0, row), 0), e0 = texelFetch(RG2, ivec2(c0, row), 0);
+  vec4 a1 = texelFetch(RG0, ivec2(c1, row), 0), b1 = texelFetch(RG1, ivec2(c1, row), 0), e1 = texelFetch(RG2, ivec2(c1, row), 0);
+  float x2 = x * x, h01 = x2 * (3.0 - 2.0 * x), h00 = 1.0 - h01, h10 = x * (x2 - 2.0 * x + 1.0), h11 = x2 * (x - 1.0);
+  vec4 ga = h00 * a0 + h10 * b0 + h01 * a1 + h11 * b1;
+  g[0] = ga.xy; g[1] = ga.zw;
+  g[2] = h00 * e0.xy + h10 * e0.zw + h01 * e1.xy + h11 * e1.zw;
+}
+void front3(int s, int slot, float r, out vec2 h[3]) {
+  float u = r * ${(NFI / RHO0).toFixed(6)}; int i = clamp(int(u), 1, ${NFI}); float x = u - float(i);
+  for (int f = 0; f < 3; f++) {
+    int c = (s * 3 + f) * ${NFI + 3} + i;
+    vec2 p0 = texelFetch(FR, ivec2(c - 1, slot), 0).xy, p1 = texelFetch(FR, ivec2(c, slot), 0).xy;
+    vec2 p2 = texelFetch(FR, ivec2(c + 1, slot), 0).xy, p3 = texelFetch(FR, ivec2(c + 2, slot), 0).xy;
+    h[f] = p1 + 0.5 * x * (p2 - p0 + x * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + x * (3.0 * (p1 - p2) + p3 - p0)));
+  }
+}
+void integ(int s, int slot, int lm, float d, float e0, float e1, bool wt, float ea, inout vec2 acc[3]) {
+  if (e1 <= e0) return;
+  vec3 fh = FH();
+  float rl = sqrt(e0 * (e0 + 2.0 * d)), rh = sqrt(e1 * (e1 + 2.0 * d));
+  float a0 = rl, b0 = min(rh, RHO0);
+  vec2 v[3];
+  if (b0 > a0) {
+    vec2 fs[3] = vec2[3](vec2(0.0), vec2(0.0), vec2(0.0));
+    int n = clamp(int(ceil(2.0 * max(W.x, max(W.y, W.z)) * (b0 - a0) / ${PH}.0)), 1, 4096);
+    float hs = (b0 - a0) / float(n);
+    for (int k = 0; k < n; k++) for (int q = 0; q < 3; q++) {
+      float r = a0 + hs * (float(k) + 0.5 + 0.5 * GX[q]), t = sqrt(d * d + r * r), e = r * r / (t + d);
+      float wg = 0.5 * hs * GW[q] * r / t;
+      if (wt) wg *= ramp(ea - e);
+      front3(s, slot, r, v);
+      for (int f = 0; f < 3; f++) fs[f] += cmul(cisC(fh[f] * e), v[f]) * wg;
+    }
+    for (int f = 0; f < 3; f++) acc[f] += cmul(fs[f], cisC(fh[f] * d));
+  }
+  a0 = max(rl, RHO0); b0 = rh;
+  if (b0 > a0) {
+    float ta = sqrt(d * d + a0 * a0), tb = sqrt(d * d + b0 * b0);
+    vec3 r3 = max(KMX - W * (a0 / ta), W * (b0 / tb) - KMN);
+    int n = clamp(int(ceil(max(r3.x, max(r3.y, r3.z)) * (b0 - a0) / ${PH}.0)), 1, 4096);
+    float hs = (b0 - a0) / float(n);
+    int row = s * HH + slot;
+    for (int k = 0; k < n; k++) for (int q = 0; q < 3; q++) {
+      float r = a0 + hs * (float(k) + 0.5 + 0.5 * GX[q]), t = sqrt(d * d + r * r);
+      float wg = 0.5 * hs * GW[q] * r / t;
+      if (wt) wg *= ramp(ea - r * r / (t + d));
+      gHat(row, lm, r, v);
+      float ph = d * d / (t + r);
+      for (int f = 0; f < 3; f++) acc[f] += cmul(cisC(fh[f] * ph), v[f]) * wg;
+    }
+  }
+}
+float dist(int s, int x) { return (s == 0 ? float(x) + 0.5 : float(WW - x) - 0.5) / cps; }
+int ringBase(float Ja) { return imod(TN - int(Ja) - JOFF, NR); }`;
+// The settled part of the arrival, per point (row: slot): the integral above over the ages that have
+// passed the turn-on since the last frame, added on. Side 0 (f0, f1), side 1 (f0, f1), (s0 f2, s1 f2).
+const FS_ACC = HEADN(3) + CPLX + CPLX2 + ARR + `
+uniform sampler2D CP0, CP1, CP2;
+uniform float faP;
+uniform int dT;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec2 ag = texelFetch(AG, ivec2(p.y, 0), 0).xy;
+  float Ja = ag.x;
+  bool fresh = ag.y > 0.5;
+  o0 = vec4(0.0); o1 = vec4(0.0); o2 = vec4(0.0);
+  if (Ja < 0.0 || Ja >= AMAXJ) return;
+  if (!fresh) { o0 = texelFetch(CP0, p, 0); o1 = texelFetch(CP1, p, 0); o2 = texelFetch(CP2, p, 0); }
+  int lm = ringBase(Ja);
+  for (int s = 0; s < 2; s++) {
+    float d = dist(s, p.x);
+    float en = HS * ((Ja - ${RAMPH}.0) + fa) - d, ep = fresh ? -1.0 : HS * ((Ja - float(dT) - ${RAMPH}.0) + faP) - d;
+    vec2 a[3] = vec2[3](vec2(0.0), vec2(0.0), vec2(0.0));
+    integ(s, p.y, lm, d, max(ep, 0.0), max(en, 0.0), false, 0.0, a);
+    if (s == 0) { o0 += vec4(a[0], a[1]); o2.xy += a[2]; } else { o1 += vec4(a[0], a[1]); o2.zw += a[2]; }
+  }
+}`;
+// The field now, on the window: from each end, the source's light that has come straight along the row,
+// less d times the arrival integral (settled part, the turn-on still under way, and the fast part at the
+// front); rows lit long enough ago, the steady field. Outputs (f0, f1) and (f2, 0, 0).
+const FS_OUT = HEADN(2) + CPLX + CPLX2 + ARR + `
+uniform sampler2D C0, C1, C2, BT, ST0, ST1;
+uniform int base;
+uniform float DS;
+void main() {
+  ivec2 n = ivec2(gl_FragCoord.xy);
+  int ys = (base + n.y) % HH;
+  float Ja = texelFetch(AG, ivec2(ys, 0), 0).x;
+  o0 = vec4(0.0); o1 = vec4(0.0);
+  if (Ja < 0.0) return;
+  ivec2 q = ivec2(n.x, ys);
+  if (Ja >= AMAXJ) { o0 = texelFetch(ST0, q, 0); o1 = vec4(texelFetch(ST1, q, 0).xy, 0.0, 0.0); return; }
+  vec3 fh = FH();
+  vec4 c0 = texelFetch(C0, q, 0), c1 = texelFetch(C1, q, 0), c2 = texelFetch(C2, q, 0);
+  int lm = ringBase(Ja);
+  vec2 sum[3] = vec2[3](vec2(0.0), vec2(0.0), vec2(0.0));
+  for (int s = 0; s < 2; s++) {
+    float d = dist(s, n.x), ea = HS * (Ja + fa) - d;
+    vec2 tl[3] = vec2[3](vec2(0.0), vec2(0.0), vec2(0.0));
+    integ(s, ys, lm, d, max(ea - RAMP, 0.0), max(ea, 0.0), true, ea, tl);
+    float t0 = sqrt(d * d + RHO0 * RHO0), e0 = RHO0 * RHO0 / (t0 + d);
+    float u = asinh(d / RHO0) / DS; int i = clamp(int(u), 1, ${NDB - 3}); float x = u - float(i);
+    vec2 C[3] = vec2[3](c0.xy, c0.zw, c2.xy);
+    if (s == 1) C = vec2[3](c1.xy, c1.zw, c2.zw);
+    for (int f = 0; f < 3; f++) {
+      int c = (s * 3 + f) * ${NDB + 1};
+      vec4 p0 = texelFetch(BT, ivec2(c + i - 1, ys), 0), p1 = texelFetch(BT, ivec2(c + i, ys), 0);
+      vec4 p2 = texelFetch(BT, ivec2(c + i + 1, ys), 0), p3 = texelFetch(BT, ivec2(c + i + 2, ys), 0);
+      vec4 b = p1 + 0.5 * x * (p2 - p0 + x * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + x * (3.0 * (p1 - p2) + p3 - p0)));
+      vec2 S = texelFetch(BT, ivec2(c + ${NDB}, ys), 0).xy, cw = cisC(fh[f] * d);
+      sum[f] += ramp(ea) * cmul(cw, S)
+        - d * (C[f] + tl[f] + cmul(ramp(ea - e0) * b.xy + dramp(ea - e0) * b.zw, cmul(cw, cisC(fh[f] * e0))));
+    }
+  }
+  o0 = vec4(sum[0], sum[1]); o1 = vec4(sum[2], 0.0, 0.0);
+}`;
+
 // A region of a (conjugated) transform, conjugated back.
 const FS_TAKE = HEAD + `
 uniform sampler2D X;
@@ -241,46 +480,11 @@ void main() {
   o = vec4(x.x, -x.y, x.z, -x.w);
 }`;
 
-// The field now, on the window: every band of light from each end, weighted by its response at
-// that point's distance from the end and the age of the light in that row of the page.
-const FS_COMBINE = HEAD + CPLX + `
-uniform sampler2DArray L;      // this part's bands: layer side * NODES + node; row: page row mod hh
-                               // (part 1: two channels; its spare .zw comes out meaningless and is not kept)
-uniform sampler2D E, A;        // the response (this part's frequencies); each row's age
-uniform int part, base, hh, ww;   // the bands' slot for the window's first row; window size
-uniform float cps, tmax, amax; // light speed (grid points per s); distances in the table; all arrived
-uniform float slow[${NODES}], lead[${NODES}], span[${NODES}];   // per band: k / |kx|; the table's ages
-vec4 at(int b, float T, float a) {   // the table, bilinear, by age from the band's group arrival
-  float tau = a - T * slow[b];
-  if (tau <= -lead[b]) return vec4(0.0);
-  if (tau >= span[b]) return vec4(1.0, 0.0, 1.0, 0.0);
-  float x = clamp(T / tmax, 0.0, 1.0) * ${ND - 1}.0, y = (tau + lead[b]) / (lead[b] + span[b]) * ${NA - 1}.0;
-  ${LINEAR ? `
-  return texture(E, vec2((float(${ND} * b) + x + 0.5) / ${NODES * ND}.0, (y + 0.5) / ${NA}.0));` : `
-  int x0 = int(floor(x)), y0 = int(floor(y)); float fx = x - float(x0), fy = y - float(y0);
-  int x1 = min(x0 + 1, ${ND - 1}), y1 = min(y0 + 1, ${NA - 1});
-  x0 += ${ND} * b; x1 += ${ND} * b;
-  return mix(mix(texelFetch(E, ivec2(x0, y0), 0), texelFetch(E, ivec2(x1, y0), 0), fx),
-             mix(texelFetch(E, ivec2(x0, y1), 0), texelFetch(E, ivec2(x1, y1), 0), fx), fy);`}
-}
-void main() {
-  ivec2 n = ivec2(gl_FragCoord.xy);
-  int ys = (base + n.y) % hh;
-  float a = texelFetch(A, ivec2(n.y, 0), 0).r;
-  if (a < 0.0) { o = vec4(0.0); return; }
-  bool done = a >= amax;
-  vec4 sum = vec4(0.0);
-  for (int s = 0; s < 2; s++) {
-    float T = (s == 0 ? float(n.x) + 0.5 : float(ww - n.x) - 0.5) / cps;
-    for (int b = 0; b < ${NODES}; b++) {
-      vec4 f = texelFetch(L, ivec3(n.x, ys, s * ${NODES} + b), 0);
-      if (done) { sum += f; continue; }
-      vec4 e = at(b, T, a);
-      sum += vec4(cmul(e.xy, f.xy), cmul(e.zw, f.zw));
-    }
-  }
-  o = sum;
-}`;
+// A region of a texture, as it is.
+const FS_COPY = HEAD + `
+uniform sampler2D X;
+uniform ivec2 org;
+void main() { o = texelFetch(X, ivec2(gl_FragCoord.xy) + org, 0); }`;
 
 // What the eye sees: each frequency's intensity, through the colour matching functions, as
 // linear sRGB: averaged over its cycle, since the eye cannot follow 200 Hz, except where the light
@@ -418,7 +622,8 @@ try {
   };
   P = {
     fft: program(FS_FFT), gsInit: program(FS_GS_INIT), gsBand: program(FS_GS_BAND), gsPhase: program(FS_GS_PHASE),
-    hat: program(FS_HAT), take: program(FS_TAKE), combine: program(FS_COMBINE),
+    take: program(FS_TAKE), copy: program(FS_COPY), um: program(FS_UM), front: program(FS_FRONT), b: program(FS_B),
+    ring: program(FS_RING), acc: program(FS_ACC), out: program(FS_OUT),
     see: program(FS_SEE), disp: program(FS_DISPLAY),
   };
 } catch (e) {
@@ -461,32 +666,27 @@ function target(w, h, half, ch = 4) {
   }
   throw new Error('no float render target');
 }
-// A stack of float layers (half precision unless `full`), each renderable.
-function layers(w, h, n, ch) {
-  for (const [ifmt, type] of formats(true, ch)) {
+// n full-float RGBA targets of w x h behind one framebuffer, drawn together.
+function mrt(w, h, n) {
+  const ts = [], f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  for (let i = 0; i < n; i++) {
     const t = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
-    nearest(gl.TEXTURE_2D_ARRAY);
-    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, ifmt, w, h, n, 0, FORMATS[ch].fmt, type, null);
-    const fbos = [];
-    let ok = true;
-    for (let i = 0; i < n && ok; i++) {
-      const f = gl.createFramebuffer();
-      gl.bindFramebuffer(gl.FRAMEBUFFER, f);
-      gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, 0, i);
-      ok = complete();
-      fbos.push(f);
-    }
-    if (ok) return { t, fbos };
-    fbos.forEach(f => gl.deleteFramebuffer(f)); gl.deleteTexture(t);
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    nearest(gl.TEXTURE_2D);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, null);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0);
+    ts.push(t);
   }
-  throw new Error('no float layer target');
+  gl.drawBuffers(ts.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+  if (!complete()) throw new Error('no float MRT target');
+  return { ts, f };
 }
-// Draw with `prog` into fbo (w x h), or only into its rows [y0, y0 + rows).
-function run(prog, fbo, w, h, tex, set, y0 = 0, rows = h) {
+// Draw with `prog` into fbo (w x h), or only into its rows [y0, y0 + rows) and columns [x0, x0 + cols).
+function run(prog, fbo, w, h, tex, set, y0 = 0, rows = h, x0 = 0, cols = w) {
   gl.useProgram(prog.p);
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-  gl.viewport(0, y0, w, rows);
+  gl.viewport(x0, y0, cols, rows);
   let unit = 0;
   for (const k in tex) {
     gl.activeTexture(gl.TEXTURE0 + unit);
@@ -505,12 +705,11 @@ let WW = 0, HH = 0;            // the window: the screen and its ring
 let d = 1;                     // grid points per CSS px
 let wavelength = 0;            // CSS px, if set by the page or ?wavelength= (else from WAVELENGTH)
 let quality = 1;               // the grid's density, of the screen's own (cut while frames are slow)
-const phys = { wl: 0, k: [0, 0, 0, 0], cps: 1, tmax: 1, amax: 1, bands: null, rate: 1 };
+const phys = { wl: 0, k: [0, 0, 0, 0], cps: 1, tmax: 1, amax: 1, rate: 1 };
 let R = null;
 let t = 0;                     // s of time
 let fitRow = 0, hasFit = false;   // the page row the last fit was made at
 let lit = null, LIT0 = 0;      // per page row (offset LIT0): the time its light was switched on, or NaN
-let ageBuf = null;
 let raf = 0, moved = false, lastStep = -1e9, colors = null;
 const SEE_MAT = new Float32Array([SEE[0][0], SEE[1][0], SEE[2][0], SEE[0][1], SEE[1][1], SEE[2][1], SEE[0][2], SEE[1][2], SEE[2][2]]);
 const pow2AtLeast = n => 1 << Math.ceil(Math.log2(Math.max(2, n)));
@@ -518,87 +717,81 @@ const pow2AtLeast = n => 1 << Math.ceil(Math.log2(Math.max(2, n)));
 function freeResources() {
   if (!R) return;
   for (const r of [...R.pair, R.mix, R.page, ...R.fit, ...R.cur, R.see]) { gl.deleteTexture(r.t); gl.deleteFramebuffer(r.f); }
-  for (const l of R.L) { gl.deleteTexture(l.t); l.fbos.forEach(f => gl.deleteFramebuffer(f)); }
-  R.E.forEach(e => gl.deleteTexture(e));
-  gl.deleteTexture(R.A);
+  for (const r of [R.UM, R.FR, R.BT, ...R.ST]) { gl.deleteTexture(r.t); gl.deleteFramebuffer(r.f); }
+  for (const m of [R.ring, ...R.C]) { m.ts.forEach(x => gl.deleteTexture(x)); gl.deleteFramebuffer(m.f); }
+  gl.deleteTexture(R.K.MD); gl.deleteTexture(R.AG); gl.deleteFramebuffer(R.out);
   R = null;
 }
-
-// Per band: k / |kx|, and the table's ages before and after the group arrival.
-function bandTimes(tmax) {
-  const slow = [], lead = [], span = [];
-  for (let b = 0; b < NODES; b++) {
-    const sb = Math.exp(LS0 + b * DLS);
-    slow.push(sb); lead.push(tmax * (sb - 1) + 0.05); span.push(1.5 + 0.5 * tmax * sb);
-  }
-  return { slow, lead, span };
-}
-// ---------------------------------------------------------------- the response from an end
-// The response of each band (see waves-response.js, which computes it in a worker, off this thread):
-// per frequency, band and distance from an end, the light arriving there by age, relative to its
-// steady state. Asked for per window size.
-const responseWorker = new Worker('/waves-response.js');
-const pendingTables = new Map();
-let tablesId = 0;
-responseWorker.onmessage = ({ data: { id, tables, error } }) => {
-  const p = pendingTables.get(id);
-  if (!p) return;
-  pendingTables.delete(id);
-  if (tables) p.resolve(tables); else p.reject(new Error(error));
-};
-responseWorker.onerror = e => {                  // (the worker did not load)
-  e.preventDefault();
-  for (const p of pendingTables.values()) p.reject(new Error('waves: response worker failed'));
-  pendingTables.clear();
-};
-let tableKey = '', tableData = null;
-function responseData(tmax, bands) {
-  const key = tmax.toFixed(4);
-  if (key !== tableKey) {
-    tableKey = key;
-    tableData = new Promise((resolve, reject) => {
-      const id = ++tablesId;
-      pendingTables.set(id, { resolve, reject });
-      responseWorker.postMessage({ id, tmax, bands, c: { RAMP, FS, NODES, ND, NA, LS0, DLS, FREQ } });
-    });
-    tableData.then(() => {}, () => {}).then(() => { if (tableKey === key) { tableKey = ''; tableData = null; } });
-                                                 // (shared while coming, then not kept)
-  }
-  return tableData;
-}
-function responseTables(data) {
-  return data.map((data, part) => {               // (part 1: one frequency, two channels)
-    const tex = gl.createTexture(), ch = part ? 2 : 4;
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    nearest(gl.TEXTURE_2D);
-    gl.texImage2D(gl.TEXTURE_2D, 0, FORMATS[ch].full[0], NODES * ND, NA, 0, FORMATS[ch].fmt, gl.FLOAT, data);
-    if (LINEAR) {
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+// The modes each part's frequencies carry (kappa, the phase step per HS as a 32-bit fixed-point
+// fraction of a turn split in 16-bit halves, and the transform column), and the tables they feed.
+function modeTable() {
+  const tw = 2 ** 32, rows = [];
+  for (let f = 0; f < 3; f++) {
+    const k = phys.k[f], w = 2 * Math.PI * FREQ[f], m = [];
+    for (let n = 1; n <= FX / 2; n++) {   // kx > 0; end 1 takes column FX - n
+      const kx = 2 * Math.PI * n / FX, s = Math.abs(kx) / k;
+      if (s < GRAZE || s > BAND) continue;
+      const kap = phys.cps * Math.sqrt(k * k - kx * kx);
+      const x = (w - kap) * HS / (2 * Math.PI), c = Math.round((x - Math.floor(x)) * tw) % tw;
+      m.push([kap, c & 0xffff, Math.floor(c / 65536), n]);
     }
-    return tex;
+    rows.push(m);
+  }
+  const NUM = Math.max(1, ...rows.map(m => m.length)), a = new Float32Array(NUM * 3 * 4);
+  const KMX = [0, 0, 0], KMN = [0, 0, 0];
+  rows.forEach((m, f) => {
+    const w = 2 * Math.PI * FREQ[f];
+    KMX[f] = m.length ? Math.max(...m.map(e => e[0])) : w;
+    KMN[f] = m.length ? Math.min(...m.map(e => e[0])) : w;
+    for (let i = 0; i < NUM; i++) a.set(m[i] || [w, 0, 0, 0], (f * NUM + i) * 4);
   });
+  const MD = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, MD);
+  nearest(gl.TEXTURE_2D);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, NUM, 3, 0, gl.RGBA, gl.FLOAT, a);
+  return { MD, NUM, KMX, KMN };
 }
 
-function allocate(tables) {
+function allocate() {
   freeResources();
-  if (Math.max(FX, FY, NODES * ND) > gl.getParameter(gl.MAX_TEXTURE_SIZE)) throw new Error('grid too large');
-  const A = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, A);
+  const K = modeTable();
+  K.NR = Math.ceil((phys.tmax + RAMP + 0.05 * phys.rate / SLOW) / HS) + 4;
+  K.AMAXJ = phys.amax / HS;
+  K.DS = Math.asinh(WW / phys.cps / RHO0) / (NDB - 3);
+  K.W = FREQ.map(f => 2 * Math.PI * f);
+  const max = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+  if (Math.max(FX, FY, 6 * K.NUM, 6 * (NFI + 3), K.NR, 2 * HH) > max) { gl.deleteTexture(K.MD); throw new Error('grid too large'); }
+  const AG = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, AG);
   nearest(gl.TEXTURE_2D);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, HH, 1, 0, gl.RED, gl.FLOAT, null);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, HH, 1, 0, gl.RG, gl.FLOAT, null);
   R = {
     pair: [target(FX, FY), target(FX, FY)],      // transforms and fitting
     mix: target(FX, FY),                         // the fitted light, transformed in y only
     page: target(FX, FY, true),                  // the page (linear sRGB)
     fit: [target(FX, FY, true), target(FX, FY, true)],   // the last fit (steady field), per part
-    L: [layers(WW, HH, 2 * NODES, 4), layers(WW, HH, 2 * NODES, 2)],   // the bands, per part: end, node
     cur: [target(WW, HH, true), target(WW, HH, true, 2)],   // the field now, on the window
     see: target(WW, HH, true),                   // what it looks like (linear sRGB)
-    E: responseTables(tables),                   // the response of each band
-    A,                                           // the age of each window row's light
+    K,                                           // the modes and their sizes
+    UM: target(6 * K.NUM, HH, false, 2),         // each window row's modes, per end and frequency (one part)
+    FR: target(6 * (NFI + 3), HH, false, 2),     // the response near the front, per end and frequency
+    BT: target(6 * (NDB + 1), HH, false, 4),     // the front's boundary terms over depth, per end and frequency
+    ring: mrt(K.NR, 2 * HH, 3),                  // the response's slow part over rho, per end (rows), frequency
+    AG,                                          // each window row's (age in steps, fresh)
+    C: [mrt(WW, HH, 3), mrt(WW, HH, 3)],         // each pixel's sum of the arrived light (ping-pong)
+    ST: [target(WW, HH, false, 4), target(WW, HH, false, 2)],   // each window row's steady field
+    out: gl.createFramebuffer(),                 // cur[0] and cur[1], drawn together
+    owner: new Int32Array(HH).fill(-(2 ** 30)),    // the page row whose light each window row holds
+    fresh: new Uint8Array(HH),                   // window rows whose sums start afresh
+    agBuf: new Float32Array(2 * HH),
+    ci: 0, top: 0, pTN: 0, faP: 0,               // the current C; the ring's newest column's step; the last frame's
   };
-  ageBuf = new Float32Array(HH);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, R.out);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, R.cur[0].t, 0);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, R.cur[1].t, 0);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+  if (!complete()) throw new Error('no float MRT target');
+  for (const c of R.C) { gl.bindFramebuffer(gl.FRAMEBUFFER, c.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
   hasFit = false; job = null;
   t = 0;
 }
@@ -728,10 +921,43 @@ const mod = (a, n) => ((a % n) + n) % n;
 const litAt = row => { const i = row + LIT0; return i >= 0 && i < lit.length ? lit[i] : NaN; };
 function setLit(row, v) { const i = row + LIT0; if (i >= 0 && i < lit.length) lit[i] = v; }
 
-// Fit the page (captured at page row `row`) and split what the ends must send into bands, a step
-// at a time (a generator: the steps can be spread over frames). Rows still on the screen since the
-// last fit keep their light; the rest of the screen is new, and only it (and a margin, where the
-// band limit lets the two meet) is split again. The bands are kept by page row, modulo HH.
+// Fit the page (captured at page row `row`) and work out what the ends must send, a step at a time
+// (a generator: the steps can be spread over frames). Rows still on the screen since the last fit
+// keep their light and their running sums; the rest of the screen is new, and only it (and a margin,
+// where the band limit lets the two meet) is fitted again and summed afresh. Rows are kept by page
+// row, modulo HH.
+// Grid rows [s0, s1) of a fit made at page row `row`, as runs of window slots: f(g, slot, n).
+function spans(row, s0, s1, f) {
+  for (let g = s0; g < s1;) {
+    const slot = mod(row + g - OY, HH), n = Math.min(s1 - g, HH - slot);
+    f(g, slot, n); g += n;
+  }
+}
+
+// Each window row's (age in steps, fresh) at step TN, for the shaders: the age of the page row it holds,
+// or -1 if that is not lit; with `screen`, also -1 unless it is the row the screen shows there now.
+function uploadAG(TN, screen) {
+  const r0 = rowNow() - RING, base = mod(r0, HH), b = R.agBuf;
+  for (let slot = 0; slot < HH; slot++) {
+    const pr = R.owner[slot], l = litAt(pr);
+    const ok = !Number.isNaN(l) && (!screen || pr === r0 + mod(slot - base, HH));
+    b[2 * slot] = ok ? TN - Math.round(l / HS) : -1;
+    b[2 * slot + 1] = R.fresh[slot];
+  }
+  gl.bindTexture(gl.TEXTURE_2D, R.AG);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, HH, 1, gl.RG, gl.FLOAT, b);
+}
+
+// The response's slow part over rho, for ring rows [y0, y0 + n) and columns [x0, x0 + cols), the newest
+// column holding step `top`.
+function ringRun(top, y0, n, x0, cols) {
+  const K = R.K;
+  run(P.ring, R.ring.f, K.NR, 2 * HH, { UM: R.UM.t, MD: K.MD, AG: R.AG }, u => {
+    gl.uniform1i(u.NUM, K.NUM); gl.uniform1i(u.NR, K.NR); gl.uniform1i(u.HH, HH);
+    gl.uniform1i(u.top, top); gl.uniform1i(u.JOFF, JOFF); gl.uniform1f(u.AMAXJ, K.AMAXJ); gl.uniform3fv(u.W, K.W);
+  }, y0, n, x0, cols);
+}
+
 function* fitJob(row, iters) {
   const pair = R.pair, T = R.page.t;
   const cs = row - fitRow;
@@ -750,7 +976,6 @@ function* fitJob(row, iters) {
     if (top && bottom) { s0 = OY - RING; s1 = OY + H + RING; }
     if (!top && !bottom) { s0 = s1 = 0; }
   }
-  const rows = [s0, s1];
   for (let part = 0; part < 2; part++) {
     const share = new Float32Array([...MIX[2 * part], ...MIX[2 * part + 1]]);
     const k = kOf(part);
@@ -784,33 +1009,43 @@ function* fitJob(row, iters) {
     a = fft(0, 'x', win);
     run(P.take, R.fit[part].f, FX, FY, { X: pair[a].t }, u => gl.uniform2i(u.org, 0, 0), win[0], HH);
     yield;
-    // Each band from each end, into the rows it belongs to.
-    if (s1 > s0) {
-      for (let side = 0; side < 2; side++) {
-        for (let node = 0; node < NODES; node++) {
-          run(P.hat, pair[0].f, FX, FY, { X: R.mix.t }, u => {
-            gl.uniform2i(u.F, FX, FY); gl.uniform2f(u.k, k[0], k[1]);
-            gl.uniform1i(u.side, side); gl.uniform1i(u.node, node);
-          }, s0, s1 - s0);
-          a = fft(0, 'x', rows);
-          const layer = R.L[part].fbos[side * NODES + node];
-          // grid row g is page row row + g - OY, kept at slot mod(that, HH); in at most two runs
-          for (let g = s0; g < s1;) {
-            const slot = mod(row + g - OY, HH), n = Math.min(s1 - g, HH - slot);
-            run(P.take, layer, WW, HH, { X: pair[a].t }, u => gl.uniform2i(u.org, OX - RING, g - slot), slot, n);
-            g += n;
-          }
-          if (node % 4 === 3) yield;
-        }
-      }
-    }
+    // Each new row's modes from each end, and its steady field, into the rows it belongs to:
+    // grid row g is page row row + g - OY, kept at slot mod(that, HH); in at most two runs.
+    spans(row, s0, s1, (g, slot, n) => {
+      run(P.um, R.UM.f, 6 * R.K.NUM, HH, { X: R.mix.t, MD: R.K.MD }, u => {
+        gl.uniform1i(u.part, part); gl.uniform1i(u.off, g - slot); gl.uniform1i(u.X0, OX - RING);
+        gl.uniform1i(u.WW, WW); gl.uniform1i(u.NUM, R.K.NUM); gl.uniform2i(u.F, FX, FY);
+      }, slot, n);
+      run(P.copy, R.ST[part].f, WW, HH, { X: R.fit[part].t }, u => gl.uniform2i(u.org, OX - RING, g - slot), slot, n);
+    });
+    yield;
   }
-  // Done: the new fit stands. Rows on the screen keep their time; new ones are switched on now;
-  // the rest are gone.
-  const keep = new Float64Array(H);
+  // From the modes, each new row's response near the front and its boundary terms over depth.
+  spans(row, s0, s1, (_g, slot, n) => {
+    run(P.front, R.FR.f, 6 * (NFI + 3), HH, { UM: R.UM.t, MD: R.K.MD }, u => gl.uniform1i(u.NUM, R.K.NUM), slot, n);
+    run(P.b, R.BT.f, 6 * (NDB + 1), HH, { UM: R.UM.t, MD: R.K.MD }, u => {
+      gl.uniform1i(u.NUM, R.K.NUM); gl.uniform1f(u.DS, R.K.DS); gl.uniform3fv(u.W, R.K.W);
+    }, slot, n);
+  });
+  // Done: the new fit stands. Rows on the screen keep their time; new ones are switched on now
+  // (on a step of HS); the rest are gone.
+  const keep = new Float64Array(H), TN = Math.floor(t / HS);
   for (let i = 0; i < H; i++) keep[i] = litAt(row + i);
   lit.fill(NaN);
-  for (let i = 0; i < H; i++) setLit(row + i, Number.isNaN(keep[i]) ? t : keep[i]);
+  for (let i = 0; i < H; i++) setLit(row + i, Number.isNaN(keep[i]) ? TN * HS : keep[i]);
+  // The rows split again have their response over rho built whole. Those new to their slot start their
+  // sums afresh (they are lit from now); a row kept on keeps its sum so far and goes on with the new
+  // response (summing all its past again would need the response out past the ring's reach).
+  spans(row, s0, s1, (g, slot, n) => {
+    for (let k = 0; k < n; k++) {
+      const pr = row + g + k - OY, i = g + k - OY;
+      const kept = R.owner[slot + k] === pr && i >= 0 && i < H && !Number.isNaN(keep[i]);
+      R.owner[slot + k] = pr;
+      if (!kept) R.fresh[slot + k] = 1;
+    }
+  });
+  uploadAG(TN, false);
+  spans(row, s0, s1, (_g, slot, n) => { for (let s = 0; s < 2; s++) ringRun(TN, s * HH + slot, n, 0, R.K.NR); });
   fitRow = row; hasFit = true;
 }
 
@@ -834,23 +1069,35 @@ function stepJob(n) {
   return !job;
 }
 
-// The field now, and what it looks like.
 function render() {
-  const row = rowNow();
-  for (let j = 0; j < HH; j++) {
-    const s = litAt(row + j - RING);
-    ageBuf[j] = Number.isNaN(s) ? -1 : t - s;
+  const row = rowNow(), K = R.K, TN = Math.floor(t / HS), fa = t / HS - TN;
+  // The ring's columns for the steps since the last frame, newest at TN.
+  uploadAG(TN, false);
+  const nc = Math.min(TN - R.top, K.NR);
+  if (nc > 0) {
+    const c0 = mod(TN - nc + 1, K.NR), n0 = Math.min(nc, K.NR - c0);
+    ringRun(TN, 0, 2 * HH, c0, n0);
+    if (nc > n0) ringRun(TN, 0, 2 * HH, 0, nc - n0);
   }
-  gl.bindTexture(gl.TEXTURE_2D, R.A);
-  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, HH, 1, gl.RED, gl.FLOAT, ageBuf);
-  for (let part = 0; part < 2; part++) {
-    run(P.combine, R.cur[part].f, WW, HH, { L: [gl.TEXTURE_2D_ARRAY, R.L[part].t], E: R.E[part], A: R.A }, u => {
-      gl.uniform1i(u.part, part); gl.uniform1i(u.base, mod(row - RING, HH));
-      gl.uniform1i(u.hh, HH); gl.uniform1i(u.ww, WW);
-      gl.uniform1f(u.cps, phys.cps); gl.uniform1f(u.tmax, phys.tmax); gl.uniform1f(u.amax, phys.amax);
-      gl.uniform1fv(u.slow, phys.bands.slow); gl.uniform1fv(u.lead, phys.bands.lead); gl.uniform1fv(u.span, phys.bands.span);
-    });
-  }
+  R.top = TN;
+  const arr = u => {
+    gl.uniform1i(u.NR, K.NR); gl.uniform1i(u.JOFF, JOFF); gl.uniform1i(u.TN, TN); gl.uniform1i(u.HH, HH); gl.uniform1i(u.WW, WW);
+    gl.uniform1f(u.cps, phys.cps); gl.uniform1f(u.AMAXJ, K.AMAXJ); gl.uniform1f(u.fa, fa);
+    gl.uniform3fv(u.W, K.W); gl.uniform3fv(u.KMX, K.KMX); gl.uniform3fv(u.KMN, K.KMN);
+  };
+  const ring = { FR: R.FR.t, RG0: R.ring.ts[0], RG1: R.ring.ts[1], RG2: R.ring.ts[2], AG: R.AG };
+  // Each point's sum of the light settled since the last frame.
+  const cp = R.C[R.ci], cn = R.C[1 - R.ci];
+  run(P.acc, cn.f, WW, HH, { ...ring, CP0: cp.ts[0], CP1: cp.ts[1], CP2: cp.ts[2] }, u => {
+    arr(u); gl.uniform1f(u.faP, R.faP); gl.uniform1i(u.dT, TN - R.pTN);
+  });
+  R.ci = 1 - R.ci; R.pTN = TN; R.faP = fa;
+  for (let j = 0; j < HH; j++) if (R.agBuf[2 * j] >= 0) R.fresh[j] = 0;
+  // The field now, on the rows the screen shows.
+  uploadAG(TN, true);
+  run(P.out, R.out, WW, HH, { ...ring, C0: cn.ts[0], C1: cn.ts[1], C2: cn.ts[2], BT: R.BT.t, ST0: R.ST[0].t, ST1: R.ST[1].t }, u => {
+    arr(u); gl.uniform1i(u.base, mod(row - RING, HH)); gl.uniform1f(u.DS, K.DS);
+  });
   const nw = wellPath(row);
   run(P.see, R.see.f, WW, HH, { C0: R.cur[0].t, C1: R.cur[1].t, WT: wellTex }, u => {
     gl.uniformMatrix3fv(u.see, false, SEE_MAT);
@@ -1180,11 +1427,16 @@ function enableGlide() {
   for (const type of ['pointerdown', 'keydown', 'touchstart']) addEventListener(type, stopGlide, { passive: true });
 }
 
-// The GPU memory a grid takes (see allocate): per window point, the bands (2 ends x NODES, 4 channels
-// for part 0 and 2 for part 1) and the field now (4 + 2) and its colour (4), half floats; per
-// transform point, 3 full-float and 3 half-float targets; and the response tables (4 + 2 channels).
+// The GPU memory a grid takes (see allocate): per window point, the field now (4 + 2) and its colour
+// (4), half floats, the running sums (2 x 3 x 4) and the steady field (4 + 2), full floats; per
+// window row, its modes, the front tables and the ring; per transform point, 3 full-float and 3
+// half-float targets.
+// (The ring's length from the light's speed, about PPW FREQ[0] grid points per field s; see allocate.)
 function gpuBytes(W, H, FX, FY) {
-  return (W + 2 * RING) * (H + 2 * RING) * (2 * NODES * 6 + 10) * 2 + FX * FY * (3 * 16 + 3 * 8) + NODES * ND * NA * 6 * 4;
+  const ww = W + 2 * RING, hh = H + 2 * RING, nr = (ww / (PPW * FREQ[0]) + RAMP + 0.05) / HS + 4;
+  const modes = 3 * Math.ceil(FX * (BAND - GRAZE));
+  return ww * hh * (10 * 2 + 2 * 48 + 24) + hh * (nr * 96 + modes * 8 + 6 * (NFI + 3) * 8 + 6 * (NDB + 1) * 16)
+    + FX * FY * (3 * 16 + 3 * 8);
 }
 
 // The canvas is 100lvh tall, so a phone's URL bar showing or hiding does not resize the box.
@@ -1217,9 +1469,9 @@ function measure() {
   const rate = own ? size(WAVELENGTH).wl / g.wl : 1;
   const cps = g.wl * g.d * F_REF;                                  // light speed, grid points per field s
   const tmax = (g.W + 2 * RING) / cps;                             // field s: light across the window
-  return { Lx, Ly, ...g, cps, tmax, rate, bands: bandTimes(tmax) };
+  return { Lx, Ly, ...g, cps, tmax, rate };
 }
-function layout(m, tables) {
+function layout(m) {
   ({ Lx, Ly, d, W, H, FX, FY } = m);
   const dpr = Math.min(devicePixelRatio || 1, 2);
   canvas.width = Math.round(Lx * dpr);
@@ -1231,21 +1483,16 @@ function layout(m, tables) {
   phys.cps = m.cps;
   phys.tmax = m.tmax;
   phys.rate = m.rate;
-  phys.bands = m.bands;
-  phys.amax = Math.max(...phys.bands.slow.map((sb, b) => phys.tmax * sb + phys.bands.span[b]));   // s: all arrived
+  phys.amax = 1.5 * (1 + phys.tmax / GRAZE);     // s: all arrived (the slowest light, GRAZE of c, across)
   LIT0 = RING + 8;
   lit = new Float64Array(Math.ceil(document.documentElement.scrollHeight * d) + 2 * (H + RING) + 32).fill(NaN);
-  allocate(tables);
+  allocate();
 }
 // The tables for a box, then the switch to it; null if the waves were switched (off, or on again)
 // or the box changed meanwhile.
 let generation = 0;
 async function prepare() {
-  const g = generation, m = measure();
-  const tables = await responseData(m.tmax, m.bands);
-  if (g !== generation) return null;
-  const now = measure();
-  return now.Lx === m.Lx && now.Ly === m.Ly ? [m, tables] : null;
+  return [measure()];
 }
 
 // Waves on: the canvas draws the page, sent in from the ends from scratch. Off: the plain page,
