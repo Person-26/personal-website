@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Back</title>
+<meta name="description" content="Drive arrays of light emitters to steer, focus and shape the light: the way this site's light is made.">
+<link rel="preload" href="/fonts/spectral-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/spectral-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/waves.css">
+<style>
+  html, body { height: 100%; overflow: hidden; }
+  main.app { position: fixed; inset: 0; max-width: none; margin: 0; padding: 0;
+    display: grid; grid-template-columns: minmax(0, 1fr) clamp(300px, 28vw, 400px); }
+  .stage { position: relative; min-width: 0; min-height: 0; touch-action: none; overflow: hidden; }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .stage canvas.overlay { cursor: crosshair; }
+  .title { margin-bottom: 0.9em; }
+  .title .site-nav { padding: 0; gap: 0.2em 1em; font-size: 0.8em; }
+  .title .site-nav .name { margin: 0; }
+  .title h1 { font-size: clamp(22px, 2.2vw, 30px); margin: 0.4em 0 0; line-height: 1.1; }
+  .side { overflow-y: auto; padding: 16px 20px 28px; border-left: 1px solid color-mix(in srgb, var(--fg) 12%, transparent); background: var(--bg); }
+  .side h2 { font-size: clamp(22px, 2vw, 28px); margin: 0 0 0.2em; }
+  .side .brief { font-size: 0.85em; margin: 0 0 0.6em; }
+  .levels { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 0.8em; }
+  .levels .mode[aria-current="true"] { border-color: var(--neg); color: var(--neg); }
+  .levels .mode:disabled { opacity: 0.35; cursor: default; }
+  .mode.on { border-color: var(--neg); color: var(--neg); }
+  .panel { font: 400 12.5px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .panel .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 6px 0; }
+  .panel label { display: flex; align-items: center; gap: 8px; width: 100%; }
+  .panel input[type="range"] { flex: 1; min-width: 0; accent-color: var(--neg); }
+  .goals { list-style: none; padding: 0; margin: 8px 0; }
+  .goals li { margin: 3px 0; }
+  .box { border-top: 1px solid color-mix(in srgb, var(--fg) 12%, transparent); margin-top: 10px; padding-top: 6px; }
+  .ok { color: #5fd35f; }
+  .no { color: var(--muted); }
+  .swatch { display: inline-block; width: 0.8em; height: 0.8em; border-radius: 50%; vertical-align: -0.05em; margin-right: 0.35em; }
+  .won { color: #5fd35f; font-weight: 600; }
+  details { margin-top: 14px; font-size: 0.8em; }
+  details summary { cursor: pointer; font-weight: 600; }
+  details p { margin: 0.4em 0; }
+  .hidden { display: none !important; }
+  @media (max-width: 760px) {
+    main.app { grid-template-columns: 1fr; grid-template-rows: 58svh minmax(0, 1fr); }
+    .side { border-left: 0; border-top: 1px solid color-mix(in srgb, var(--fg) 12%, transparent); }
+  }
+</style>
+</head>
+<body>
+<main id="content" class="app">
+  <div class="stage" id="stage">
+    <canvas id="ant-field" aria-hidden="true"></canvas>
+    <canvas id="overlay" class="overlay" aria-label="The emitters, their light and the stations"></canvas>
+    <p class="hidden" id="no-gl" style="position: absolute; inset: 40% 10% auto">This game needs WebGL2, which this browser doesn't provide.</p>
+  </div>
+  <div class="side">
+    <div class="title">
+      <nav class="site-nav" aria-label="Site">
+        <a class="name" href="/">Home</a>
+        <a href="/cv">CV</a>
+        <a href="/publications">Publications</a>
+        <a href="/site">This site</a>
+      </nav>
+    </div>
+    <div class="levels" id="levels" role="group" aria-label="Levels"></div>
+    <h2 id="level-name"></h2>
+    <p class="brief" id="level-brief"></p>
+    <div class="panel">
+      <ul class="goals" id="goals"></ul>
+      <div class="row" id="hardware"></div>
+      <div class="row" id="design-colour"></div>
+      <div class="row" id="tools"></div>
+      <div id="beams"></div>
+      <div id="emitter" class="box hidden">
+        <div class="row"><strong id="emitter-title"></strong>
+          <button class="mode" type="button" id="emitter-reset">Undo edits</button></div>
+        <div class="row"><label>phase <input type="range" id="emitter-phase" min="-180" max="180" step="1"> <span id="emitter-phase-v"></span></label></div>
+        <div id="emitter-arrive"></div>
+      </div>
+      <div class="row"><button class="mode" type="button" id="reset">Start again</button></div>
+      <p class="row" id="status" aria-live="polite"></p>
+      <div class="row"><button class="mode hidden" type="button" id="next">Next level →</button></div>
+    </div>
+    <noscript><p>The game needs JavaScript.</p></noscript>
+    <details>
+      <summary>How to play</summary>
+      <p>Drive the emitters so the light reaches the receivers and misses the eavesdroppers. Add tools and drag their handles: a focus (cross), a steered beam (arrow), a null (ring). Click an emitter to shift its phase by hand. Each tool unlocks once you've done its job by hand.</p>
+    </details>
+    <details>
+      <summary>How it works</summary>
+      <p class="muted">The light is the site's: a 2D wave, one frequency per colour. Each emitter sends out a circular wave whose strength and phase the drive sets, and the light everywhere is the sum of all of them. Each colour has its own wavelength, so the same settings send each colour differently. The readings use the light's average intensity; the moving waves are shown slowed down.</p>
+    </details>
+  </div>
+</main>
+
+<script src="/antenna-physics.js"></script>
+<script src="/antenna.js"></script>
+</body>
+</html>
