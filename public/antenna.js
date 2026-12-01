@@ -527,7 +527,10 @@ void main() {
     button(`Daily${dailySolved.includes(today) ? ' ✓' : ''}`, mode === 'daily', unlocked <= DAILY_AFTER, startDaily, unlocked <= DAILY_AFTER ? `Opens after level ${DAILY_AFTER}` : '');
     button('Sandbox', mode === 'sandbox', false, () => { mode = 'sandbox'; load(0); });
   }
+  // The page's address names what is shown (#daily, #sandbox, #level-N), so it can be shared.
+  const hashNow = () => mode === 'daily' ? '#daily' : mode === 'sandbox' ? '#sandbox' : `#level-${level + 1}`;
   function load(i, fresh = false) {
+    setTimeout(() => { if (location.hash !== hashNow()) history.replaceState(null, '', hashNow()); });
     if (mode === 'level') level = i;
     sel = -1; drag = null; hot = null;
     const L = LV(), k = KEY();
@@ -703,6 +706,17 @@ void main() {
     drawOverlay();
     requestAnimationFrame(frame);
   }
-  load(Math.min(unlocked - 1, LEVELS.length - 1));
+  // Start where the address says: #daily (open to anyone with the link: the daily brings its own
+  // tools), #sandbox, #level-N (if unlocked); else the furthest level reached.
+  function fromHash() {
+    const h = location.hash.slice(1), m = /^level-(\d+)$/.exec(h);
+    if (h === 'daily') { if (mode !== 'daily') startDaily(); return; }
+    if (h === 'sandbox') { mode = 'sandbox'; load(0); return; }
+    mode = 'level';
+    load(m && +m[1] >= 1 && +m[1] <= unlocked ? +m[1] - 1 : Math.min(unlocked - 1, LEVELS.length - 1));
+  }
+  addEventListener('hashchange', () => { if (location.hash !== hashNow()) fromHash(); });
+  if (location.hash === '#daily') load(Math.min(unlocked - 1, LEVELS.length - 1));   // (something to show while it is made)
+  fromHash();
   requestAnimationFrame(frame);
 })();
