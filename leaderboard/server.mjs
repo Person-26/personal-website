@@ -1,7 +1,7 @@
 // The beamforming game's leaderboard (public/antenna.html), served on fly.io. Scores are never taken
 // from the browser: it sends its design, and the score is worked out here with the same code the
 // game runs (public/antenna-physics.js, public/antenna-levels.js). Plain Node: node:http, node:sqlite.
-//   GET  /api/board?b=<board>    the top scores ('level:<name>' or 'daily:<YYYY-MM-DD>')
+//   GET  /api/board?b=<board>    the top scores ('level:<name>' or 'daily<version>:<YYYY-MM-DD>')
 //   POST /api/score              { board, name, design } -> { score, best, rank }
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -46,11 +46,11 @@ const making = new Map();
 async function boardLevel(board) {
   const i = board.indexOf(':'), kind = board.slice(0, i), arg = board.slice(i + 1);
   if (kind === 'level') return BL.levelByName(arg) || null;
-  if (kind !== 'daily' || !dateOk(arg)) return null;
-  const row = q.daily.get(arg);
+  if (kind !== 'daily' + BL.DAILY_V || !dateOk(arg)) return null;   // (only this version's daily)
+  const key = `${arg}#v${BL.DAILY_V}`, row = q.daily.get(key);
   if (row) return JSON.parse(row.level);
-  if (!making.has(arg)) making.set(arg, BL.makeDaily(arg).then(L => { q.addDaily.run(arg, JSON.stringify(L)); making.delete(arg); return L; }));
-  return making.get(arg);
+  if (!making.has(key)) making.set(key, BL.makeDaily(arg).then(L => { q.addDaily.run(key, JSON.stringify(L)); making.delete(key); return L; }));
+  return making.get(key);
 }
 const num = v => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) < 1e5;
 // The design, checked against the level: only its tools, as many as it allows, finite numbers.
@@ -112,9 +112,8 @@ async function handle(req) {
     if (!L || L.sandbox) return [400, { error: 'no such board' }];
     const d = cleanDesign(L, body.design);
     if (!d) return [400, { error: 'that design isn\'t allowed on this level' }];
-    const r = BL.evaluate(L, d);
-    if (!r.valid) return [400, { error: 'an eavesdropper hears too much (it must be at -15 dB or less)' }];
-    const score = Math.round(r.score * 1e4) / 1e4;   // (shown to 0.1 dB; kept finer so ties are rare)
+    const r = BL.evaluate(L, d);                     // (the score: secure bits, see secrecy())
+    const score = Math.round(r.score * 1e4) / 1e4;   // (shown to 0.01; kept finer so ties are rare)
     q.upsert.run(b, name, score, JSON.stringify(d), Date.now());
     const best = q.best.get(b, name).score;
     return [200, { score, best, rank: q.above.get(b, best).n + 1 }];

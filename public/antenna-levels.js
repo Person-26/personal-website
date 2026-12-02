@@ -142,6 +142,7 @@
   // an L-shaped corner, each of a random kind, kept clear of the emitters and of each other.
   const KINDS = ['soft', 'hard', 'partial', 'absorbing'];
   const KIND_NAME = { soft: 'soft', hard: 'hard', partial: 'half-reflecting', absorbing: 'absorbing' };
+  const an = w => (/^[aeiou]/.test(w) ? 'an ' : 'a ') + w;
   function shapes(rnd, xmax) {
     const pick = a => a[Math.floor(rnd() * a.length)], between = (a, b) => a + (b - a) * rnd();
     const kinds = ['screen', 'pillars', 'plate', 'corner'], chosen = [];
@@ -156,11 +157,11 @@
         let y = -1600;
         for (const c of gaps) { const w = between(320, 460) / 2; if (c - w - y > 200) obs.push(B.wall(x0, y, x0, c - w, t, kind)); y = c + w; }
         if (1600 - y > 200) obs.push(B.wall(x0, y, x0, 1600, t, kind));
-        words.push(`a ${KIND_NAME[kind]} screen with ${n === 1 ? 'a slit' : 'two slits'}`);
+        words.push(`${an(KIND_NAME[kind])} screen with ${n === 1 ? 'a slit' : 'two slits'}`);
       } else if (kd === 'pillars') {
         const n = 1 + Math.floor(rnd() * 3);
         for (let i = 0; i < n; i++) obs.push(B.pillar(Math.round(between(-600, xmax - 200)), Math.round(between(-1000, 1000)), Math.round(between(120, 260)), kind));
-        words.push(`${n === 1 ? 'a' : n === 2 ? 'two' : 'three'} ${KIND_NAME[kind]} pillar${n > 1 ? 's' : ''}`);
+        words.push(`${n === 1 ? an(KIND_NAME[kind]) : (n === 2 ? 'two ' : 'three ') + KIND_NAME[kind]} pillar${n > 1 ? 's' : ''}`);
       } else if (kd === 'plate') {
         const cx = between(-400, xmax - 300), cy = between(-800, 800), L = between(800, 1400), a = between(0, Math.PI);
         obs.push(B.wall(cx - L / 2 * Math.cos(a), cy - L / 2 * Math.sin(a), cx + L / 2 * Math.cos(a), cy + L / 2 * Math.sin(a), t, kind));
@@ -168,15 +169,17 @@
       } else {
         const cx = between(-300, xmax - 400), cy = between(-700, 700), a = between(0, 2 * Math.PI), L1 = between(700, 1100), L2 = between(700, 1100);
         obs.push(B.wall(cx, cy, cx + L1 * Math.cos(a), cy + L1 * Math.sin(a), t, kind), B.wall(cx, cy, cx + L2 * Math.cos(a + Math.PI / 2), cy + L2 * Math.sin(a + Math.PI / 2), t, kind));
-        words.push(`a ${KIND_NAME[kind]} corner`);
+        words.push(`${an(KIND_NAME[kind])} corner`);
       }
     }
     return { obs, words };
   }
   // A point clear of every obstacle by at least m (nm).
   const clear = (obs, p, m) => obs.every(o => !B.inside(o.poly, p.x, p.y) && o.poly.every(([x, y]) => Math.hypot(x - p.x, y - p.y) > m));
+  // The daily challenge's version: a new one (new rules or generator) makes a fresh board and cache.
+  const DAILY_V = 3;
   async function makeDaily(date) {
-    const rnd = mulberry32(hashStr('beamforming geometry ' + date));
+    const rnd = mulberry32(hashStr(`beamforming daily v${DAILY_V} ` + date));
     const pick = a => a[Math.floor(rnd() * a.length)];
     for (let attempt = 0; ; attempt++) {
       const two = rnd() < 0.25, lams = two ? pick([[460, 620], [460, 540], [540, 620]]) : [pick([460, 540, 620])];
@@ -189,7 +192,7 @@
       const L = { lams, em, hw: HW[hwName](lams), obstacles: obs, start: [] };
       const nsrc = scatterFor(obs, emitters(L, {}), lams[0]).src.length;
       if (nsrc > MAXAUX) continue;
-      const nT = 2 + (rnd() < 0.35 ? 1 : 0), nQ = attempt >= 8 ? 0 : 1 + (rnd() < 0.35 ? 1 : 0), targets = [], quiet = [];
+      const nT = 2 + (rnd() < 0.35 ? 1 : 0), nQ = 1 + (rnd() < 0.35 ? 1 : 0), targets = [], quiet = [];
       const inRoom = () => ({ x: Math.round(-900 + (xmax + 900) * rnd()), y: Math.round(-1300 + 2600 * rnd()) });
       for (let tries = 0; targets.length < nT && tries < 2000; tries++) { const p = inRoom(); if (clear(obs, p, 150) && targets.every(t => Math.hypot(t.x - p.x, t.y - p.y) > 500)) targets.push(p); }
       for (let tries = 0; quiet.length < nQ && tries < 2000; tries++) {
@@ -198,22 +201,29 @@
       }
       if (targets.length < nT) continue;
       Object.assign(L, { name: `Daily · ${date}`, tools: { focus: Math.min(4, nT + 1), null: quiet.length }, targets, quiet });
-      const r = await optimize(L, rnd);
-      if (Math.min(...r.t) > -14 && r.q.every(v => v <= QUIET + 1e-6)) {
-        L.targets = targets.map((p, i) => ({ ...p, best: r.t[i] }));
+      {
+        L.daily = true;
         const recv = nT === 2 ? 'Two receivers' : 'Three receivers', eav = quiet.length === 0 ? '' : quiet.length === 1 ? ' and an eavesdropper' : ' and two eavesdroppers';
         const arr = em === 'LR' ? '12 emitters on each side' : em === 'L' ? '12 emitters' : '8 emitters';
         const hwd = hwName === 'delays' ? ', true time delays' : hwName === '2bit' ? ', full power with 2-bit phases' : '';
-        L.brief = `${recv}${eav}; ${lams.join(' and ')} nm light, ${arr}${hwd}; ${words.join(' and ')}.`;
+        L.brief = `${recv}${eav}; ${lams.join(' and ')} nm light, ${arr}${hwd}; ${words.join(' and ')}. Score as high as you can.`;
         return L;
       }
     }
   }
 
+  // The score: how much gets through securely, in bits per symbol (secrecy capacity). Each station's
+  // reading becomes the rate it could receive, log2(1 + SNR), with the noise NOISE dB below the most
+  // light the array could put there; the score is the weakest receiver's rate (every colour) less
+  // the strongest eavesdropper's. Both always count, smoothly: about 10 bits for a receiver at 0 dB
+  // alone, 4.9 with an eavesdropper at -15 dB, 9 with it at -30 dB.
+  const NOISE = -30;
+  const rate = db => Math.log2(1 + 10 ** ((db - NOISE) / 10));
+  const secrecy = (t, q) => rate(Math.min(...t.flat())) - (q.length ? rate(Math.max(...q.flat())) : 0);
   // A design's readings: per target and per colour the light there, dB of the most there could be
   // (physical: 0 dB is every emitter at full power, all arriving in step), the same for the quiet
-  // stations; whether it passes (each target at least its best known + GOAL, each quiet one QUIET
-  // or less); and its score, the weakest target reading, valid if every quiet one holds.
+  // stations; whether it passes (a level, not the daily: each target at least its best known + GOAL,
+  // each quiet one QUIET or less); and its score (secrecy, above).
   function evaluate(L, design) {
     const hw = L.hw || {}, em = emitters(L, design), ks = L.lams.map(K);
     const ws = B.drive(em, { beams: design.beams || [], nulls: design.nulls || [], edits: design.edits || {} }, ks,
@@ -228,14 +238,13 @@
     };
     const read = st => ks.map((k, c) => st.far !== undefined ? B.farReading(em, ws[c], k, rad(st.far)) : B.readingG(gfun(st, c), ws[c]));
     const t = L.targets.map(read), q = L.quiet.map(read);
-    const pass = t.every((v, i) => v.every(x => x >= L.targets[i].best + GOAL)) && q.every(v => v.every(x => x <= QUIET));
     const valid = q.every(v => v.every(x => x <= QUIET));
-    const score = Math.min(...t.flat());
-    return { em, ws, ks, imgs, scs, gfun, t, q, pass, valid, score };
+    const pass = !L.daily && t.every((v, i) => v.every(x => x >= L.targets[i].best + GOAL)) && q.every(v => v.every(x => x <= QUIET));
+    return { em, ws, ks, imgs, scs, gfun, t, q, pass, valid, score: secrecy(t, q) };
   }
   // A board's level: a numbered level by name, or the daily for a date (made with makeDaily).
   const levelByName = name => LEVELS.find(L => L.name === name);
 
   root.BeamLevels = { VIEW, AX, SPAN, GOAL, QUIET, MAXAUX, K, row, focus, steer, LEVELS, emitters, HALF, wallsFor, obstaclesFor, HW,
-    scatterFor, hashStr, mulberry32, optimize, makeDaily, evaluate, levelByName };
+    scatterFor, hashStr, mulberry32, optimize, makeDaily, evaluate, levelByName, secrecy, NOISE, DAILY_V };
 })(typeof window !== 'undefined' ? window : globalThis);

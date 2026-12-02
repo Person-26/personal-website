@@ -37,8 +37,9 @@ sources just inside each obstacle, fitted so the boundary condition holds round 
 outside is then an exact sum of waves, accurate to about 1e-3 (checked against the exact solution for a
 circular pillar and by refining the sources). A daily challenge is generated from the date (seeded, so
 the same for everyone), with two shapes of random kinds, 2-3 receivers, 1-2 eavesdroppers and
-sometimes coarse phases or two colours; its best is found in the browser by the same kind of
-optimizer. It opens after the Cancel level. A sandbox sets the emitters,
+sometimes coarse phases or two colours; it has no pass mark, only a score. It opens after the Cancel
+level. Scores (leaderboard) are secrecy capacity in bits per symbol: the weakest receiver's
+log2(1 + SNR) less the strongest eavesdropper's, with the noise 30 dB below the most light possible. A sandbox sets the emitters,
 colours, hardware, walls and stations freely. Every level has the same goal: each receiver within 1.5 dB of the best design an optimizer found
 for that level with the in-game tools (its 0 dB), each eavesdropper at -15 dB or less; progress and designs are kept in `localStorage`.
 

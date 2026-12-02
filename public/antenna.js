@@ -25,6 +25,7 @@
     return [r, g, b].map(c => Math.max(0, Math.min(1, c)));
   }
   const css = c => `rgb(${c.map(v => Math.round(255 * v)).join(',')})`;
+  const fmtBits = v => `${v.toFixed(2)} bits`;
   const fmtDB = v => v < -60 ? 'dark' : (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(1) + ' dB';
   const rad = d => d * Math.PI / 180, deg = r => Math.round(r * 180 / Math.PI);
 
@@ -34,19 +35,18 @@
   const LV = () => mode === 'daily' ? daily.level : mode === 'sandbox' ? sandboxLevel() : LEVELS[level];
   const KEY = () => mode === 'daily' ? 'daily-' + daily.date : mode === 'sandbox' ? 'sandbox' : level;
   let unlocked = 1;
-  const saved = {}, dailySolved = [];
+  const saved = {};
   // The sandbox's settings: emitters, colours, hardware, walls, and the stations placed.
   const sb = { em: 'L8', lams: [540], hw: 'phase', walls: 'none', targets: [{ x: 300, y: 200 }], quiet: [] };
   try {
     unlocked = Math.max(1, Math.min(LEVELS.length, +localStorage.getItem('beam4-unlocked') || 1));
-    dailySolved.push(...JSON.parse(localStorage.getItem('beam-daily-solved') || '[]'));
     Object.assign(sb, JSON.parse(localStorage.getItem('beam-sandbox') || '{}'));
     Object.assign(saved, JSON.parse(localStorage.getItem('beam4-designs') || '{}'));
   } catch (e) { /* not stored */ }
   const store = () => {
     try {
       localStorage.setItem('beam4-unlocked', String(unlocked)); localStorage.setItem('beam4-designs', JSON.stringify(saved));
-      localStorage.setItem('beam-daily-solved', JSON.stringify(dailySolved.slice(-400))); localStorage.setItem('beam-sandbox', JSON.stringify(sb));
+      localStorage.setItem('beam-sandbox', JSON.stringify(sb));
     } catch (e) { /* not stored */ }
   };
 
@@ -59,7 +59,6 @@
     const won = !L.sandbox && r.pass;
     res = { ...r, aux, won, qm: QUIET };
     if (mode === 'level' && won && level + 1 >= unlocked && level + 1 < LEVELS.length) { unlocked = level + 2; levelButtons(); }
-    if (mode === 'daily' && won && !dailySolved.includes(daily.date)) { dailySolved.push(daily.date); levelButtons(); }
     saved[KEY()] = design;
     store();
     panel();
@@ -303,7 +302,7 @@ void main() {
     });
     gl.uniform2fv(U.pos, pos); gl.uniform2fv(U.cur, cur);
     gl.uniform1fv(U.k, k); gl.uniform1fv(U.wt, wt); gl.uniform3fv(U.col, col);
-    const spots = L.targets.filter(st => st.far === undefined).slice(0, 3), tpos = new Float32Array(6), tthr = new Float32Array(3);
+    const spots = L.daily ? [] : L.targets.filter(st => st.far === undefined).slice(0, 3), tpos = new Float32Array(6), tthr = new Float32Array(3);
     spots.forEach((st, j) => { tpos[2 * j] = st.x; tpos[2 * j + 1] = st.y; tthr[j] = 10 ** ((st.best + GOAL) / 10); });
     gl.uniform1i(U.nt, spots.length); gl.uniform2fv(U.tpos, tpos); gl.uniform1fv(U.tthr, tthr);
     const imgs = res.imgs, im = new Float32Array(4 * B.IMG_MAX), ic = new Float32Array(B.IMG_MAX), wl = new Float32Array(8), walls = L.walls || [];
@@ -389,8 +388,8 @@ void main() {
       const right = X > overlay.width / 2;
       label(X, Y, values, L.lams, ok, right ? -16 * px : 16 * px, 4 * px);
     };
-    L.targets.forEach((st, i) => station(st, res.t[i], res.t[i].map(v => v >= st.best + GOAL), false));
-    L.quiet.forEach((st, i) => station(st, res.q[i], res.q[i].map(v => v <= res.qm), true));
+    L.targets.forEach((st, i) => station(st, res.t[i], res.t[i].map(v => !L.daily && v >= st.best + GOAL), false));
+    L.quiet.forEach((st, i) => station(st, res.q[i], res.q[i].map(v => !L.daily && v <= res.qm), true));
     // The tools' handles.
     ctx.lineWidth = 2 * px;
     design.beams.forEach((b, i) => {
@@ -437,6 +436,9 @@ void main() {
       $('goals').querySelectorAll('[data-rmst]').forEach(b => b.addEventListener('click', () => {
         const k = b.dataset.rmst; (k[0] === 't' ? sb.targets : sb.quiet).splice(+k.slice(1), 1); solve();
       }));
+    } else if (L.daily) {                          // (the daily: no marks, just the readings and the score)
+      const one = (st, vals, kind) => `<li>${kind} at (${Math.round(st.x)}, ${Math.round(st.y)}): ${vals.map((v, c) => `${swatch(L.lams[c])}${fmtDB(v)}`).join(' ')}</li>`;
+      $('goals').innerHTML = L.targets.map((st, i) => one(st, res.t[i], 'receiver')).join('') + L.quiet.map((st, i) => one(st, res.q[i], 'eavesdropper')).join('');
     } else $('goals').innerHTML =
       L.targets.map((st, i) => line(st, res.t[i], res.t[i].map(v => v >= st.best + GOAL), `needs ${fmtDB(st.best + GOAL)} or more`)).join('') +
       L.quiet.map((st, i) => line({ ...st, quiet: true }, res.q[i], res.q[i].map(v => v <= res.qm), `must stay at ${fmtDB(res.qm)} or less`)).join('');
@@ -500,8 +502,7 @@ void main() {
     $('sandbox').classList.toggle('hidden', mode !== 'sandbox');
     // The leaderboard: this design's score (the weakest receiver), valid if every eavesdropper holds.
     $('board').classList.toggle('hidden', !boardId());
-    $('my-score').textContent = `your score ${fmtDB(res.score)}${res.valid ? '' : ' (an eavesdropper hears too much)'}`;
-    $('lb-submit').disabled = !res.valid;
+    $('my-score').textContent = `your score ${fmtBits(res.score)}`;
   }
   const edit = (key, v) => {
     design.edits = design.edits || {};
@@ -523,8 +524,7 @@ void main() {
       $('levels').appendChild(b);
     };
     LEVELS.forEach((L, i) => button(`${i + 1}. ${L.name}`, mode === 'level' && i === level, i >= unlocked, () => { mode = 'level'; load(i); }));
-    const today = dateKey();
-    button(`Daily${dailySolved.includes(today) ? ' ✓' : ''}`, mode === 'daily', unlocked <= DAILY_AFTER, startDaily, unlocked <= DAILY_AFTER ? `Opens after level ${DAILY_AFTER}` : '');
+    button('Daily', mode === 'daily', unlocked <= DAILY_AFTER, startDaily, unlocked <= DAILY_AFTER ? `Opens after level ${DAILY_AFTER}` : '');
     button('Sandbox', mode === 'sandbox', false, () => { mode = 'sandbox'; load(0); });
   }
   function load(i, fresh = false) {
@@ -560,12 +560,12 @@ void main() {
   // runs on fly.io (the page's leaderboard-api meta), or locally on port 8790 when the page is local.
   const API = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) ? 'http://127.0.0.1:8790'
     : (document.querySelector('meta[name="leaderboard-api"]') || {}).content || '';
-  const boardId = () => mode === 'level' ? 'level:' + LEVELS[level].name : mode === 'daily' && daily ? 'daily:' + daily.date : null;
+  const boardId = () => mode === 'level' ? 'level:' + LEVELS[level].name : mode === 'daily' && daily ? `daily${BL.DAILY_V}:` + daily.date : null;
   let myName = '';
   try { myName = localStorage.getItem('beam-name') || ''; } catch (e) { /* none */ }
   $('lb-name').value = myName;
   function showBoard(top) {
-    $('lb-list').innerHTML = top.length ? top.map(e => `<li class="${e.name === myName ? 'me' : ''}">${e.name.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])} · ${fmtDB(e.score)}</li>`).join('')
+    $('lb-list').innerHTML = top.length ? top.map(e => `<li class="${e.name === myName ? 'me' : ''}">${e.name.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])} · ${fmtBits(e.score)}</li>`).join('')
       : '<li class="muted">No scores yet.</li>';
   }
   async function fetchBoard() {
@@ -591,7 +591,7 @@ void main() {
       const r = await fetch(API + '/api/score', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ board: b, name, design: clean }) });
       const j = await r.json();
       if (!r.ok) { $('lb-msg').textContent = j.error || 'Not accepted.'; return; }
-      $('lb-msg').textContent = `Scored ${fmtDB(j.score)}. Your best here: ${fmtDB(j.best)}, rank ${j.rank}.`;
+      $('lb-msg').textContent = `Scored ${fmtBits(j.score)}. Your best here: ${fmtBits(j.best)}, rank ${j.rank}.`;
       fetchBoard();
     } catch (e) { $('lb-msg').textContent = 'The leaderboard is unavailable here.'; }
   });
@@ -628,7 +628,7 @@ void main() {
     if (making) return;
     if (!daily || daily.date !== date) {
       let cached = null;
-      try { cached = JSON.parse(localStorage.getItem('beam-daily2-level') || 'null'); } catch (e) { /* none */ }
+      try { cached = JSON.parse(localStorage.getItem(`beam-daily${BL.DAILY_V}-level`) || 'null'); } catch (e) { /* none */ }
       if (cached && cached.date === date) daily = cached;
       else {
         $('level-name').textContent = 'Daily'; $('level-brief').textContent = 'Working out today\'s challenge…';
@@ -636,7 +636,7 @@ void main() {
         const made = { date, level: await makeDaily(date) };   // (the current level stays on meanwhile)
         making = false;
         daily = made;
-        try { localStorage.setItem('beam-daily2-level', JSON.stringify(daily)); } catch (e) { /* not stored */ }
+        try { localStorage.setItem(`beam-daily${BL.DAILY_V}-level`, JSON.stringify(daily)); } catch (e) { /* not stored */ }
       }
     }
     mode = 'daily';
@@ -703,11 +703,16 @@ void main() {
     drawOverlay();
     requestAnimationFrame(frame);
   }
-  // #skip in the address unlocks every level (and so the daily), once; then it is taken off.
-  if (location.hash === '#skip') {
+  // #skip in the address unlocks every level (and so the daily); then it is taken off. Checked on
+  // load and whenever the address's # changes (adding it to an open page doesn't reload it).
+  function skip() {
+    if (location.hash !== '#skip') return false;
     unlocked = LEVELS.length; store();
     history.replaceState(null, '', location.pathname + location.search);
+    return true;
   }
+  addEventListener('hashchange', () => { if (skip()) { mode = 'level'; load(LEVELS.length - 1); } });
+  skip();
   load(Math.min(unlocked - 1, LEVELS.length - 1));
   requestAnimationFrame(frame);
 })();
